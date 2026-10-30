@@ -2131,9 +2131,14 @@ app.get("/api/fees/report/paid", authenticate, async (req, res) => {
     }
 
     const query = { active: true };
-    if (campusId) query.campusId = campusId;
     if (classId) query.classId = classId;
     if (section) query.section = String(section).toUpperCase();
+    if (campusId) {
+      query.$or = [
+        { campusId: campusId },
+        { "feeRecords.receivedAtCampusId": campusId },
+      ];
+    }
 
     const students = await Student.find(
       {
@@ -2157,6 +2162,7 @@ app.get("/api/fees/report/paid", authenticate, async (req, res) => {
       },
     ).lean();
     const reportMap = new Map();
+    const campusTotals = new Map();
 
     students.forEach((student) => {
       student.feeRecords
@@ -2165,7 +2171,10 @@ app.get("/api/fees/report/paid", authenticate, async (req, res) => {
             record.status === "Paid" &&
             record.paidDate &&
             record.paidDate >= startDate &&
-            record.paidDate <= endDate,
+            record.paidDate <= endDate &&
+            (!campusId ||
+              record.receivedAtCampusId === campusId ||
+              (!record.receivedAtCampusId && student.campusId === campusId)),
         )
         .forEach((record) => {
           const existing = reportMap.get(student.id) || {
@@ -2195,6 +2204,16 @@ app.get("/api/fees/report/paid", authenticate, async (req, res) => {
             existing.latestPaidDate = record.paidDate;
           }
           reportMap.set(student.id, existing);
+
+          const receivingCampusId = record.receivedAtCampusId || null;
+          const campusTotal = campusTotals.get(receivingCampusId) || {
+            campusId: receivingCampusId,
+            totalPaid: 0,
+            totalPayments: 0,
+          };
+          campusTotal.totalPaid += paidAmount;
+          campusTotal.totalPayments += 1;
+          campusTotals.set(receivingCampusId, campusTotal);
         });
     });
 
@@ -2222,6 +2241,9 @@ app.get("/api/fees/report/paid", authenticate, async (req, res) => {
           0,
         ),
         totalPaid: report.reduce((sum, student) => sum + student.totalPaid, 0),
+        campusTotals: Array.from(campusTotals.values()).sort((a, b) =>
+          String(a.campusId || "").localeCompare(String(b.campusId || "")),
+        ),
       },
     });
   } catch (error) {

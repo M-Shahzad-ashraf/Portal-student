@@ -405,6 +405,12 @@ const getPaidFeeReport = async (req, res) => {
     let query = { active: true };
     if (classId) query.classId = classId;
     if (section) query.section = String(section).toUpperCase();
+    if (campusId) {
+      query.$or = [
+        { campusId: campusId },
+        { "feeRecords.receivedAtCampusId": campusId },
+      ];
+    }
 
     const students = await Student.find(query).populate("classId");
     const reportMap = new Map();
@@ -418,7 +424,9 @@ const getPaidFeeReport = async (req, res) => {
             record.paidDate &&
             record.paidDate >= startDate &&
             record.paidDate <= endDate &&
-            (!campusId || record.receivedAtCampusId === campusId),
+            (!campusId ||
+              record.receivedAtCampusId === campusId ||
+              (!record.receivedAtCampusId && student.campusId === campusId)),
         )
         .forEach((record) => {
           const existing = reportMap.get(student.id) || {
