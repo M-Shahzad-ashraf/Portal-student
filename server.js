@@ -670,7 +670,9 @@ app.get("/api/dashboard/stats", authenticate, async (req, res) => {
         Student.countDocuments({ active: true }),
         Class.countDocuments(),
         Class.aggregate([{ $group: { _id: "$campusId", count: { $sum: 1 } } }]),
-        Expense.aggregate([{ $group: { _id: null, total: { $sum: "$amount" } } }]),
+        Expense.aggregate([
+          { $group: { _id: null, total: { $sum: "$amount" } } },
+        ]),
         Student.aggregate([
           { $match: { active: true } },
           {
@@ -909,6 +911,7 @@ app.get("/api/students/export", authenticate, async (req, res) => {
       section: 1,
       name: 1,
     });
+    const classNameMap = await buildClassNameMap(students);
 
     const rows = students.map((s, i) => ({
       "#": i + 1,
@@ -917,7 +920,7 @@ app.get("/api/students/export", authenticate, async (req, res) => {
       "Father Name": s.fatherName,
       "Father Phone": s.fatherPhone || "",
       Campus: getCampusLabel(s.campusId),
-      Class: s.className || s.classId,
+      Class: resolveClassName(s, classNameMap),
       Section: s.section,
       "Roll No": s.rollNo || "",
       Gender: s.gender || "",
@@ -1014,6 +1017,36 @@ const CAMPUS_LABELS = {
 };
 
 const getCampusLabel = (campusId) => CAMPUS_LABELS[campusId] || campusId || "";
+
+// Student.classId is a string (e.g. "K6"), not a Class ObjectId ref.
+// Resolve display name from Class by { id, campusId }.
+const buildClassNameMap = async (students = []) => {
+  const pairs = [
+    ...new Set(
+      students
+        .filter((s) => s?.classId && s?.campusId)
+        .map((s) => `${s.campusId}::${s.classId}`),
+    ),
+  ];
+  if (pairs.length === 0) return new Map();
+
+  const classes = await Class.find({
+    $or: pairs.map((pair) => {
+      const [campusId, id] = pair.split("::");
+      return { campusId, id };
+    }),
+  })
+    .select("id campusId name")
+    .lean();
+
+  return new Map(classes.map((c) => [`${c.campusId}::${c.id}`, c.name]));
+};
+
+const resolveClassName = (student, classNameMap) =>
+  classNameMap?.get(`${student.campusId}::${student.classId}`) ||
+  student.className ||
+  student.classId ||
+  "";
 
 const resolveImportCampusId = (input) => {
   const normalized = String(input || "")
@@ -2031,6 +2064,7 @@ app.get("/api/fees/report/monthly", authenticate, async (req, res) => {
       name: 1,
       campusId: 1,
       classId: 1,
+      className: 1,
       section: 1,
       rollNo: 1,
       fatherName: 1,
@@ -2043,13 +2077,17 @@ app.get("/api/fees/report/monthly", authenticate, async (req, res) => {
       },
     }).lean();
 
+    const classNameMap = await buildClassNameMap(students);
+
     const report = students.map((student) => {
+      const className = resolveClassName(student, classNameMap);
       if (isMonthBeforeFeeStart(student, month)) {
         return {
           studentId: student.id,
           studentName: student.name,
           campusId: student.campusId,
           classId: student.classId,
+          className,
           section: student.section,
           rollNo: student.rollNo,
           fatherName: student.fatherName,
@@ -2071,6 +2109,7 @@ app.get("/api/fees/report/monthly", authenticate, async (req, res) => {
         studentName: student.name,
         campusId: student.campusId,
         classId: student.classId,
+        className,
         section: student.section,
         rollNo: student.rollNo,
         fatherName: student.fatherName,
@@ -2155,16 +2194,19 @@ app.get("/api/fees/report/paid", authenticate, async (req, res) => {
         name: 1,
         campusId: 1,
         classId: 1,
+        className: 1,
         section: 1,
         fatherName: 1,
         fatherPhone: 1,
         feeRecords: 1,
       },
     ).lean();
+    const classNameMap = await buildClassNameMap(students);
     const reportMap = new Map();
     const campusTotals = new Map();
 
     students.forEach((student) => {
+      const className = resolveClassName(student, classNameMap);
       student.feeRecords
         .filter(
           (record) =>
@@ -2182,6 +2224,7 @@ app.get("/api/fees/report/paid", authenticate, async (req, res) => {
             studentName: student.name,
             campusId: student.campusId,
             classId: student.classId,
+            className,
             section: student.section,
             fatherName: student.fatherName,
             fatherPhone: student.fatherPhone,
@@ -2461,6 +2504,12 @@ app.get(
 
       const settingsDoc = await Settings.getSingleton();
       const lateFee = settingsDoc.lateFee ?? 200;
+      const classDoc = await Class.findOne({
+        id: student.classId,
+        campusId: student.campusId,
+      })
+        .select("name")
+        .lean();
 
       res.json({
         success: true,
@@ -2471,6 +2520,7 @@ app.get(
             fatherName: student.fatherName,
             rollNo: student.rollNo,
             classId: student.classId,
+            className: classDoc?.name || student.className || student.classId,
             section: student.section,
             campusId: student.campusId,
           },
@@ -2869,6 +2919,14 @@ app.get(
       const currentStatus = currentMonth.status;
 
       const campusLabel = getCampusLabel(student.campusId);
+      const classDoc = await Class.findOne({
+        id: student.classId,
+        campusId: student.campusId,
+      })
+        .select("name")
+        .lean();
+      const className =
+        classDoc?.name || student.className || student.classId || "—";
 
       // --- PDF Generation (A4, 2-copy family style) ---
       const doc = new PDFDocument({ size: "A4", margin: 0 });
@@ -2993,7 +3051,7 @@ app.get(
 
         drawField(
           "Class / Section",
-          `${student.classId} - ${student.section}`,
+          `${className} - ${student.section}`,
           leftX,
           infoY + lineH * 3,
           145,

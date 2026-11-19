@@ -1,4 +1,5 @@
 const Student = require("../models/Student");
+const Class = require("../models/Class");
 const { generateReceiptNumber } = require("../utils/helpers");
 const {
   ACADEMIC_FEE_MONTHS,
@@ -9,6 +10,35 @@ const {
   getStudentFeeStartIndex,
   isMonthBeforeFeeStart,
 } = require("../utils/feeUtils");
+
+// Student.classId is a string (e.g. "K6"), not a Class ObjectId ref.
+const buildClassNameMap = async (students = []) => {
+  const pairs = [
+    ...new Set(
+      students
+        .filter((s) => s?.classId && s?.campusId)
+        .map((s) => `${s.campusId}::${s.classId}`),
+    ),
+  ];
+  if (pairs.length === 0) return new Map();
+
+  const classes = await Class.find({
+    $or: pairs.map((pair) => {
+      const [campusId, id] = pair.split("::");
+      return { campusId, id };
+    }),
+  })
+    .select("id campusId name")
+    .lean();
+
+  return new Map(classes.map((c) => [`${c.campusId}::${c.id}`, c.name]));
+};
+
+const resolveClassName = (student, classNameMap) =>
+  classNameMap?.get(`${student.campusId}::${student.classId}`) ||
+  student.className ||
+  student.classId ||
+  "";
 
 // Get fee summary for a student
 const getStudentFeeSummary = async (req, res) => {
@@ -308,15 +338,18 @@ const getMonthlyFeeReport = async (req, res) => {
     if (classId) query.classId = classId;
     if (section) query.section = String(section).toUpperCase();
 
-    const students = await Student.find(query).populate("classId");
+    const students = await Student.find(query);
+    const classNameMap = await buildClassNameMap(students);
 
     const report = students.map((student) => {
+      const className = resolveClassName(student, classNameMap);
       if (isMonthBeforeFeeStart(student, month)) {
         return {
           studentId: student.id,
           studentName: student.name,
           campusId: student.campusId,
           classId: student.classId,
+          className,
           section: student.section,
           rollNo: student.rollNo,
           fatherName: student.fatherName,
@@ -340,6 +373,7 @@ const getMonthlyFeeReport = async (req, res) => {
         studentName: student.name,
         campusId: student.campusId,
         classId: student.classId,
+        className,
         section: student.section,
         rollNo: student.rollNo,
         fatherName: student.fatherName,
@@ -412,11 +446,13 @@ const getPaidFeeReport = async (req, res) => {
       ];
     }
 
-    const students = await Student.find(query).populate("classId");
+    const students = await Student.find(query);
+    const classNameMap = await buildClassNameMap(students);
     const reportMap = new Map();
     const campusTotals = new Map();
 
     students.forEach((student) => {
+      const className = resolveClassName(student, classNameMap);
       student.feeRecords
         .filter(
           (record) =>
@@ -433,8 +469,8 @@ const getPaidFeeReport = async (req, res) => {
             studentId: student.id,
             studentName: student.name,
             campusId: student.campusId,
-            classId: student.classId?._id || student.classId,
-            className: student.classId?.name || student.classId,
+            classId: student.classId,
+            className,
             section: student.section,
             fatherName: student.fatherName,
             fatherPhone: student.fatherPhone,
@@ -570,6 +606,7 @@ const generateChallan = async (req, res) => {
     const challanNo = student.id;
     const issueDate = `${year}-${String(calendarMonthIndex + 1).padStart(2, "0")}-01`;
     const dueDate = `${year}-${String(calendarMonthIndex + 1).padStart(2, "0")}-10`;
+    const classNameMap = await buildClassNameMap([student]);
 
     res.json({
       success: true,
@@ -580,6 +617,7 @@ const generateChallan = async (req, res) => {
           fatherName: student.fatherName,
           rollNo: student.rollNo,
           classId: student.classId,
+          className: resolveClassName(student, classNameMap),
           section: student.section,
           campusId: student.campusId,
         },
