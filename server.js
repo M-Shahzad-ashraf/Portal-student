@@ -898,12 +898,27 @@ app.get("/api/dashboard/recent", authenticate, async (req, res) => {
 // Export route MUST come before /:id to avoid route conflict
 app.get("/api/students/export", authenticate, async (req, res) => {
   try {
-    const { format = "xlsx", campusId, campus, classId, section } = req.query;
+    const {
+      format = "xlsx",
+      campusId,
+      campus,
+      classId,
+      section,
+      search,
+    } = req.query;
     let query = { active: true };
     const finalCampusId = campusId || campus;
     if (finalCampusId) query.campusId = finalCampusId;
     if (classId) query.classId = classId;
     if (section) query.section = section;
+    if (search) {
+      query.$or = [
+        { name: { $regex: search, $options: "i" } },
+        { id: { $regex: search, $options: "i" } },
+        { rollNo: { $regex: search, $options: "i" } },
+        { fatherName: { $regex: search, $options: "i" } },
+      ];
+    }
 
     const students = await Student.find(query).sort({
       campusId: 1,
@@ -913,25 +928,256 @@ app.get("/api/students/export", authenticate, async (req, res) => {
     });
     const classNameMap = await buildClassNameMap(students);
 
-    const rows = students.map((s, i) => ({
-      "#": i + 1,
-      "Student ID": s.id,
-      "Full Name": s.name,
-      "Father Name": s.fatherName,
-      "Father Phone": s.fatherPhone || "",
-      Campus: getCampusLabel(s.campusId),
-      Class: resolveClassName(s, classNameMap),
-      Section: s.section,
-      "Roll No": s.rollNo || "",
-      Gender: s.gender || "",
-      DOB: s.dob ? new Date(s.dob).toISOString().split("T")[0] : "",
-      "B-Form/CNIC": s.bForm || "",
-      Address: s.address || "",
-      "Monthly Fee": s.monthlyFee || 2000,
-    }));
+    const feeRecordFields = [
+      "_id",
+      "month",
+      "year",
+      "status",
+      "amount",
+      "paidAmount",
+      "paidDate",
+      "receipt",
+      "receivedAtCampusId",
+      "updatedBy",
+      "updatedAt",
+      ...new Set(
+        students.flatMap((student) =>
+          student.feeRecords.flatMap((record) =>
+            Object.keys(record.toObject()),
+          ),
+        ),
+      ),
+    ];
+    const currentAcademicPeriods = ACADEMIC_FEE_MONTHS.slice(
+      0,
+      ACADEMIC_FEE_MONTHS.indexOf(
+        CALENDAR_MONTHS[new Date().getMonth()],
+      ) + 1,
+    ).map(
+      (month) => `${month} ${getFeeYearForMonth(month, getAcademicYearStart())}`,
+    );
+    const feePeriods = [
+      ...new Set(
+        currentAcademicPeriods.concat(
+          students.flatMap((student) =>
+            student.feeRecords.map(
+              (record) => `${record.month} ${record.year}`,
+            ),
+          ),
+        ),
+      ),
+    ];
+    const schemaStudentFields = [
+      "_id",
+      "id",
+      "name",
+      "fatherName",
+      "fatherPhone",
+      "campusId",
+      "classId",
+      "className",
+      "section",
+      "rollNo",
+      "gender",
+      "dob",
+      "admissionDate",
+      "feeStartMonth",
+      "bloodGroup",
+      "bForm",
+      "email",
+      "address",
+      "monthlyFee",
+      "feeRecords",
+      "notes",
+      "active",
+      "createdAt",
+      "updatedAt",
+      "__v",
+    ];
+    const studentFields = [
+      ...new Set(
+        schemaStudentFields.concat(
+          students.flatMap((student) =>
+            Object.keys(student.toObject()).filter(
+              (field) => field !== "feeRecords",
+            ),
+          ),
+        ),
+      ),
+    ];
+    const fieldLabels = {
+      _id: "Database ID",
+      id: "Student ID",
+      name: "Full Name",
+      fatherName: "Father Name",
+      fatherPhone: "Father Phone",
+      campusId: "Campus ID",
+      classId: "Class ID",
+      className: "Class Name (Stored)",
+      section: "Section",
+      rollNo: "Roll No",
+      gender: "Gender",
+      dob: "Date of Birth",
+      admissionDate: "Admission Date",
+      feeStartMonth: "Fee Start Month",
+      bloodGroup: "Blood Group",
+      bForm: "B-Form/CNIC",
+      email: "Email",
+      address: "Address",
+      monthlyFee: "Monthly Fee",
+      notes: "Notes",
+      active: "Active",
+      createdAt: "Created At",
+      updatedAt: "Updated At",
+      __v: "Database Version",
+    };
+    const toCellValue = (value) => {
+      if (value === null || value === undefined) return "";
+      if (value instanceof Date) return value.toISOString();
+      if (typeof value === "object") return JSON.stringify(value);
+      return value;
+    };
+    const academicYearStart = getAcademicYearStart();
+    const currentAcademicIndex = ACADEMIC_FEE_MONTHS.indexOf(
+      CALENDAR_MONTHS[new Date().getMonth()],
+    );
+    const feeSummary = (student) => {
+      const currentRecords = [];
+      const feeStartIndex = getStudentFeeStartIndex(student);
 
+      for (let i = feeStartIndex; i <= currentAcademicIndex; i++) {
+        const month = ACADEMIC_FEE_MONTHS[i];
+        const year = getFeeYearForMonth(month, academicYearStart);
+        const record = student.feeRecords.find(
+          (fee) => fee.month === month && Number(fee.year) === year,
+        );
+        const status = record?.status || "Unpaid";
+        const amount = Number(record?.amount ?? student.monthlyFee ?? 0);
+        const paidAmount =
+          status === "Paid"
+            ? Number(record?.paidAmount ?? amount)
+            : status === "Partial"
+              ? Number(record?.paidAmount || 0)
+              : 0;
+        currentRecords.push({ month, status, amount, paidAmount });
+      }
+
+      const paid = currentRecords.filter((record) => record.status === "Paid");
+      const partial = currentRecords.filter(
+        (record) => record.status === "Partial",
+      );
+      const unpaid = currentRecords.filter(
+        (record) => record.status !== "Paid" && record.status !== "Partial",
+      );
+
+      return {
+        "Paid Months (Current Academic Year)": paid.length,
+        "Paid Month Names (Current Academic Year)": paid
+          .map((record) => record.month)
+          .join(", "),
+        "Partial Months (Current Academic Year)": partial.length,
+        "Partial Month Names (Current Academic Year)": partial
+          .map((record) => record.month)
+          .join(", "),
+        "Unpaid Months (Current Academic Year)": unpaid.length,
+        "Unpaid Month Names (Current Academic Year)": unpaid
+          .map((record) => record.month)
+          .join(", "),
+        "Expected Fee (Current Academic Year)": currentRecords.reduce(
+          (sum, record) => sum + record.amount,
+          0,
+        ),
+        "Fee Paid (Current Academic Year)": currentRecords.reduce(
+          (sum, record) => sum + record.paidAmount,
+          0,
+        ),
+        "Fee Due (Current Academic Year)": currentRecords.reduce(
+          (sum, record) => sum + Math.max(0, record.amount - record.paidAmount),
+          0,
+        ),
+      };
+    };
+    const rows = students.map((student, index) => {
+      const studentData = student.toObject();
+      const row = {
+        "#": index + 1,
+        ...Object.fromEntries(
+          studentFields.map((field) => [
+            fieldLabels[field] || field,
+            toCellValue(studentData[field]),
+          ]),
+        ),
+        Campus: getCampusLabel(student.campusId),
+        Class: resolveClassName(student, classNameMap),
+        "Total Fee Paid (All Records)": student.feeRecords.reduce(
+          (sum, record) =>
+            sum +
+            (record.status === "Paid"
+              ? Number(record.paidAmount ?? record.amount ?? 0)
+              : record.status === "Partial"
+                ? Number(record.paidAmount || 0)
+                : 0),
+          0,
+        ),
+        ...feeSummary(student),
+        "Complete Fee Records (JSON)": JSON.stringify(
+          student.feeRecords.map((record) => record.toObject()),
+        ),
+      };
+
+      for (const period of feePeriods) {
+        const record = student.feeRecords.find(
+          (fee) => `${fee.month} ${fee.year}` === period,
+        );
+        const [month] = period.split(" ");
+        const isCurrentPeriod = currentAcademicPeriods.includes(period);
+        const applicable = !isMonthBeforeFeeStart(student, month);
+        const defaultValues = {
+          month,
+          year: Number(period.split(" ")[1]),
+          status: applicable ? "Unpaid" : "N/A",
+          amount: applicable ? Number(student.monthlyFee || 0) : 0,
+          paidAmount: 0,
+        };
+        for (const field of feeRecordFields) {
+          const value = record?.[field];
+          row[`Fee ${period} - ${field}`] = toCellValue(
+            value !== undefined
+              ? value
+              : isCurrentPeriod
+                ? defaultValues[field]
+                : "",
+          );
+        }
+      }
+      return row;
+    });
+
+    const feeSummaryColumns = [
+      "Total Fee Paid (All Records)",
+      "Paid Months (Current Academic Year)",
+      "Paid Month Names (Current Academic Year)",
+      "Partial Months (Current Academic Year)",
+      "Partial Month Names (Current Academic Year)",
+      "Unpaid Months (Current Academic Year)",
+      "Unpaid Month Names (Current Academic Year)",
+      "Expected Fee (Current Academic Year)",
+      "Fee Paid (Current Academic Year)",
+      "Fee Due (Current Academic Year)",
+      "Complete Fee Records (JSON)",
+    ];
+    const exportHeaders = [
+      "#",
+      ...studentFields.map((field) => fieldLabels[field] || field),
+      "Campus",
+      "Class",
+      ...feeSummaryColumns,
+      ...feePeriods.flatMap((period) =>
+        feeRecordFields.map((field) => `Fee ${period} - ${field}`),
+      ),
+    ];
     const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.json_to_sheet(rows);
+    const ws = XLSX.utils.json_to_sheet(rows, { header: exportHeaders });
     XLSX.utils.book_append_sheet(wb, ws, "Students");
 
     if (format === "csv") {
